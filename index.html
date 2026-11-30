@@ -1194,6 +1194,7 @@
           <button class="md-seg-btn active" onclick="mdSetPool(this,'redraft')">Redraft</button>
           <button class="md-seg-btn" onclick="mdSetPool(this,'dynasty')">Dynasty</button>
           <button class="md-seg-btn" onclick="mdSetPool(this,'rookie')">Rookie</button>
+          <button class="md-seg-btn" onclick="mdSetPool(this,'prospects2027')">2027 Prospects</button>
         </div>
       </div>
 
@@ -1211,8 +1212,9 @@
       </div>
 
       <div class="md-option-group">
-        <label>Position Minimums <span style="color:var(--muted);text-transform:none;font-weight:400">(every team must draft at least this many)</span></label>
-        <div id="md-minimums-display" style="display:flex;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--muted)"></div>
+        <label>Starting Lineup <span style="color:var(--muted);text-transform:none;font-weight:400">(set how many of each position a team starts — adjust within the allowed range)</span></label>
+        <div id="md-minimums-display" style="display:flex;gap:10px;flex-wrap:wrap"></div>
+        <div id="md-lineup-note" style="font-size:11px;color:var(--muted);margin-top:8px"></div>
       </div>
 
       <div class="md-option-group">
@@ -1297,6 +1299,7 @@
             <div class="filter-pill active" onclick="mdADPTypeFilter(this,'redraft')">Redraft</div>
             <div class="filter-pill" onclick="mdADPTypeFilter(this,'dynasty')">Dynasty</div>
             <div class="filter-pill" onclick="mdADPTypeFilter(this,'rookie')">Rookie</div>
+            <div class="filter-pill" onclick="mdADPTypeFilter(this,'prospects2027')">2027 Prospects</div>
           </div>
           <div style="margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap" id="md-adp-filters"></div>
           </div>
@@ -1354,6 +1357,8 @@ let redraft=[];
 let dynasty=[];
 let rookies=[];
 let idpData=[];
+// 2027 Prospects: admin-maintained list per position { QB:[{name,school}], ... }
+let prospects2027 = { QB:[], RB:[], WR:[], TE:[], DL:[], LB:[], DB:[] };
 const newsItems=[
   {tag:'fa',    label:'Free Agency',headline:"Kenneth Walker III signs 3-year $43M deal with Kansas City Chiefs — Super Bowl MVP joins Patrick Mahomes' offense",time:'Mar 12',source:'NBC Sports'},
   {tag:'trade', label:'Trade',      headline:"Kyler Murray released by Cardinals, signs 1-year deal with Minnesota Vikings — major boost for Justin Jefferson's 2026 value",time:'Mar 11',source:'ESPN'},
@@ -3717,8 +3722,9 @@ function renderRosterPage() {
 const MD = {
   includeDefense: false,
   numTeams:   8,
-  pool:       'redraft',  // 'redraft' | 'dynasty' | 'rookie'
+  pool:       'redraft',  // 'redraft' | 'dynasty' | 'rookie' | 'prospects2027'
   rookieScope: 'offense', // 'offense' | 'all' (only used when pool==='rookie')
+  lineup:     { QB:1, RB:2, WR:2, TE:1, DL:2, LB:2, DB:2 },  // adjustable starting lineup (per-position starters)
   rounds:      12,      // number of draft rounds (per-type min/max enforced)
   format:     'ppr',
   timerSecs:  60,
@@ -3806,31 +3812,36 @@ const MD_DEFENSE = ['DL','LB','DB'];
 // =====================================================
 // MOCK DRAFT: rounds + positional minimums per draft type
 // =====================================================
-const MD_TYPE_CONFIG = {
-  redraft: { minRounds: 6,  maxRounds: 15, defaultRounds: 12, mins: { QB:1, RB:2, WR:2, TE:1 } },
-  dynasty: { minRounds: 6,  maxRounds: 15, defaultRounds: 12, mins: { QB:1, RB:2, WR:2, TE:1 } },
-  // rookie handled dynamically by scope below
+// Adjustable starting-lineup ranges (min..max starters a user can set per position).
+const LINEUP_RANGES = { QB:[1,2], RB:[2,3], WR:[2,4], TE:[1,2], DL:[1,2], LB:[1,3], DB:[1,3] };
+// Default starting lineup (standard) each draft opens at.
+const LINEUP_DEFAULTS = { QB:1, RB:2, WR:2, TE:1, DL:2, LB:2, DB:2 };
+const LINEUP_OFF = ['QB','RB','WR','TE'];
+const LINEUP_DEF = ['DL','LB','DB'];
+
+// Round bounds per draft type. idp = when the Offense+Defense toggle is on.
+// maxRounds is generous so large/flex lineups are craftable; the user may
+// intentionally have more starting-lineup spots than rounds (that is allowed).
+const MD_ROUNDS_BOUNDS = {
+  redraft:       { off:{min:6,max:16,dflt:12}, idp:{min:10,max:20,dflt:14} },
+  dynasty:       { off:{min:6,max:16,dflt:12}, idp:{min:10,max:20,dflt:14} },
+  rookie:        { off:{min:5,max:12,dflt:8},  idp:{min:8, max:16,dflt:12} },
+  prospects2027: { off:{min:6,max:16,dflt:12}, idp:{min:10,max:20,dflt:14} },
 };
-// Defensive minimums added when the "Offense + Defense" (IDP) toggle is on.
-const MD_DEF_MINS = { DL:2, LB:2, DB:2 };
 
 function mdGetTypeConfig() {
-  // Rookie keeps its scope toggle (offense-only vs all)
-  if (MD.pool === 'rookie') {
-    if (MD.includeDefense) {
-      return { minRounds: 12, maxRounds: 15, defaultRounds: 13, mins: { QB:1, RB:2, WR:2, TE:1, DL:2, LB:2, DB:2 } };
-    }
-    return { minRounds: 6, maxRounds: 10, defaultRounds: 8, mins: { QB:1, RB:2, WR:2, TE:1 } };
-  }
-  const base = MD_TYPE_CONFIG[MD.pool] || MD_TYPE_CONFIG.redraft;
-  // Apply the Offense + Defense toggle for redraft/dynasty
+  // Minimums come from the user-adjustable starting lineup (MD.lineup). Offense
+  // is always included; defense only when the Offense + Defense toggle is on.
+  // These drive the team-cap math and the CPU's "force minimums" guard.
+  const mins = {};
+  LINEUP_OFF.forEach(p => { mins[p] = (MD.lineup && MD.lineup[p]) || LINEUP_DEFAULTS[p]; });
   if (MD.includeDefense) {
-    return {
-      minRounds: 12, maxRounds: 16, defaultRounds: 13,
-      mins: Object.assign({}, base.mins, MD_DEF_MINS)
-    };
+    LINEUP_DEF.forEach(p => { mins[p] = (MD.lineup && MD.lineup[p]) || LINEUP_DEFAULTS[p]; });
   }
-  return base;
+  // Round bounds depend on the draft type and whether defense is included.
+  const b = MD_ROUNDS_BOUNDS[MD.pool] || MD_ROUNDS_BOUNDS.redraft;
+  const rb = MD.includeDefense ? b.idp : b.off;
+  return { minRounds: rb.min, maxRounds: rb.max, defaultRounds: rb.dflt, mins };
 }
 
 // Render the rounds selector + minimums display based on current draft type
@@ -3923,9 +3934,42 @@ function mdRenderRoundsUI() {
 
   const minsEl = document.getElementById('md-minimums-display');
   if (minsEl) {
-    minsEl.innerHTML = Object.entries(cfg.mins)
-      .map(([pos, n]) => '<span style="background:#151918;border:1px solid #252C2A;border-radius:5px;padding:4px 9px"><strong style="color:#1E90FF">' + n + '</strong> ' + pos + '</span>')
-      .join('');
+    if (!MD.lineup) MD.lineup = Object.assign({}, LINEUP_DEFAULTS);
+    // Which positions to show: offense always; defense only when toggle is on.
+    const showPos = MD.includeDefense ? LINEUP_OFF.concat(LINEUP_DEF) : LINEUP_OFF.slice();
+    let html = '';
+    showPos.forEach(pos => {
+      const range = LINEUP_RANGES[pos];
+      const val = (MD.lineup[pos] != null) ? MD.lineup[pos] : LINEUP_DEFAULTS[pos];
+      const atMin = val <= range[0];
+      const atMax = val >= range[1];
+      html += '<div style="display:flex;align-items:center;gap:6px;background:#151918;border:1px solid #252C2A;border-radius:7px;padding:5px 8px">' +
+        '<span style="font-weight:700;color:#1E90FF;min-width:24px">' + pos + '</span>' +
+        '<button type="button" onclick="mdSetLineup(\'' + pos + '\',-1)" ' + (atMin?'disabled':'') + ' style="width:22px;height:22px;border-radius:5px;border:1px solid #333;background:' + (atMin?'#1a1f1d':'#222b28') + ';color:' + (atMin?'#555':'#fff') + ';cursor:' + (atMin?'default':'pointer') + ';font-size:14px;line-height:1">\u2212</button>' +
+        '<span style="font-family:Bebas Neue,sans-serif;font-size:18px;min-width:16px;text-align:center">' + val + '</span>' +
+        '<button type="button" onclick="mdSetLineup(\'' + pos + '\',1)" ' + (atMax?'disabled':'') + ' style="width:22px;height:22px;border-radius:5px;border:1px solid #333;background:' + (atMax?'#1a1f1d':'#222b28') + ';color:' + (atMax?'#555':'#fff') + ';cursor:' + (atMax?'default':'pointer') + ';font-size:14px;line-height:1">+</button>' +
+        '<span style="font-size:9px;color:#555">' + range[0] + '-' + range[1] + '</span>' +
+      '</div>';
+    });
+    // FLEX indicator (fixed at 1)
+    html += '<div style="display:flex;align-items:center;gap:6px;background:#12171a;border:1px dashed #2a3a44;border-radius:7px;padding:5px 10px">' +
+      '<span style="font-weight:700;color:#F5C842">FLEX</span>' +
+      '<span style="font-family:Bebas Neue,sans-serif;font-size:18px">1</span>' +
+      '<span style="font-size:9px;color:#555">RB/WR/TE</span>' +
+    '</div>';
+    minsEl.innerHTML = html;
+  }
+
+  // Lineup summary + a friendly note when the starting lineup exceeds the rounds.
+  const noteEl = document.getElementById('md-lineup-note');
+  if (noteEl) {
+    const needs = (typeof mdStarterNeeds === 'function') ? mdStarterNeeds() : {};
+    const totalStarters = Object.values(needs).reduce((a,b) => a + b, 0);
+    let note = '<strong style="color:#cbd5e1">' + totalStarters + '</strong> starting spots per team (incl. 1 FLEX)';
+    if (totalStarters > MD.rounds) {
+      note += ' \u2014 <span style="color:#F5C842">more than ' + MD.rounds + ' rounds, so teams won\'t fill every starting slot. That\'s allowed.</span>';
+    }
+    noteEl.innerHTML = note;
   }
 }
 
@@ -3965,12 +4009,36 @@ function mdUnmetMinimums(teamIdx) {
 // FLEX is satisfied by an extra RB/WR/TE. Defense included only when the draft
 // has defensive positions in its minimums (i.e. the "offense + defense" toggle).
 function mdStarterNeeds() {
-  const cfg = mdGetTypeConfig();
-  const hasDef = ['DL','LB','DB'].some(p => (cfg.mins[p] || 0) > 0);
-  // Standard starting lineup
-  const starters = { QB:1, RB:2, WR:2, TE:1, FLEX:1 };
-  if (hasDef) { starters.DL = 2; starters.LB = 2; starters.DB = 2; }
+  // Starting lineup = the user-adjustable per-position counts, plus a fixed FLEX
+  // (1 extra RB/WR/TE). Defense is included only when the toggle is on.
+  const L = MD.lineup || LINEUP_DEFAULTS;
+  const starters = {
+    QB: L.QB != null ? L.QB : LINEUP_DEFAULTS.QB,
+    RB: L.RB != null ? L.RB : LINEUP_DEFAULTS.RB,
+    WR: L.WR != null ? L.WR : LINEUP_DEFAULTS.WR,
+    TE: L.TE != null ? L.TE : LINEUP_DEFAULTS.TE,
+    FLEX: 1
+  };
+  if (MD.includeDefense) {
+    starters.DL = L.DL != null ? L.DL : LINEUP_DEFAULTS.DL;
+    starters.LB = L.LB != null ? L.LB : LINEUP_DEFAULTS.LB;
+    starters.DB = L.DB != null ? L.DB : LINEUP_DEFAULTS.DB;
+  }
   return starters;
+}
+
+// Adjust one position's starter count within its allowed range, then refresh UI.
+function mdSetLineup(pos, delta) {
+  const range = LINEUP_RANGES[pos];
+  if (!range) return;
+  if (!MD.lineup) MD.lineup = Object.assign({}, LINEUP_DEFAULTS);
+  const cur = (MD.lineup[pos] != null) ? MD.lineup[pos] : LINEUP_DEFAULTS[pos];
+  let next = cur + delta;
+  if (next < range[0]) next = range[0];
+  if (next > range[1]) next = range[1];
+  MD.lineup[pos] = next;
+  mdRenderRoundsUI();
+  if (typeof mdUpdateTeamOptions === 'function') mdUpdateTeamOptions();
 }
 
 // Count how many starting slots of each type this team has already satisfied.
@@ -4069,13 +4137,6 @@ function mdGetRankedPool(draftType, rookieScope) {
   const OFF = ['QB','RB','WR','TE'];
   const DEF = ['DL','LB','DB'];
 
-  // 1. Which published-rankings source to use for this draft type.
-  // Defense now lives INSIDE redraft/dynasty/rookie rankings (no separate IDP list).
-  let ranked = [];
-  if (draftType === 'redraft')      ranked = (typeof redraft !== 'undefined' && redraft) ? redraft : [];
-  else if (draftType === 'dynasty') ranked = (typeof dynasty !== 'undefined' && dynasty) ? dynasty : [];
-  else if (draftType === 'rookie')  ranked = (typeof rookies !== 'undefined' && rookies) ? rookies : [];
-
   // Include defense only when the Offense + Defense toggle is on.
   const wantDef = !!MD.includeDefense;
 
@@ -4085,6 +4146,38 @@ function mdGetRankedPool(draftType, rookieScope) {
     if (DEF.includes(pos)) return wantDef;   // defense only when toggle on
     return false;
   };
+
+  // --- 2027 PROSPECTS: pool comes entirely from the admin-maintained list ---
+  // (not NFL rankings/rosters). Each position's list is in entry order; the CPU
+  // drafts them in that order (best-first) until ADP accumulates.
+  if (draftType === 'prospects2027') {
+    const ordered = [];
+    let order = 1;
+    const seen = new Set();
+    PROSPECT_POSITIONS.forEach(pos => {
+      if (!posOK(pos)) return;
+      (prospects2027[pos] || []).forEach((pr, idx) => {
+        const nm = (pr.name || '').trim();
+        if (!nm) return;
+        const key = nm.toLowerCase();
+        if (seen.has(key)) return;
+        seen.add(key);
+        ordered.push({
+          name: nm, pos: pos, team: (pr.school || '').trim() || 'PROS',
+          is_rookie: false, draftVal: 10000 - order, ranked: true, posRank: idx + 1
+        });
+        order++;
+      });
+    });
+    return ordered;
+  }
+
+  // 1. Which published-rankings source to use for this draft type.
+  // Defense now lives INSIDE redraft/dynasty/rookie rankings (no separate IDP list).
+  let ranked = [];
+  if (draftType === 'redraft')      ranked = (typeof redraft !== 'undefined' && redraft) ? redraft : [];
+  else if (draftType === 'dynasty') ranked = (typeof dynasty !== 'undefined' && dynasty) ? dynasty : [];
+  else if (draftType === 'rookie')  ranked = (typeof rookies !== 'undefined' && rookies) ? rookies : [];
 
   // Normalize a name (strip trailing " (R)" rookie tag) for matching
   const clean = (n) => (n || '').replace(/\s*\(R\)\s*$/, '').trim();
@@ -4263,7 +4356,9 @@ async function mdStartDraft() {
   const MIN_POOL = 10;
   if (!MD.draftOrder || poolLen < MIN_POOL) {
     let why;
-    if (MD.pool === 'rookie') {
+    if (MD.pool === 'prospects2027') {
+      why = 'Not enough 2027 prospects available (' + poolLen + ' found). Add prospects in Admin \u2192 2027 Prospects' + (MD.includeDefense ? ', including defensive positions (DL/LB/DB), or switch to Offense Only.' : '.');
+    } else if (MD.pool === 'rookie') {
       why = 'Not enough rookie players available (' + poolLen + ' found). Rookie drafts need players flagged as rookies in the roster (Admin → Rosters, check the "R" box) and/or published Rookie rankings.';
     } else if (MD.includeDefense) {
       why = 'Not enough players available (' + poolLen + ' found) for an offense + defense ' + MD.pool.toUpperCase() + ' draft. Make sure your rosters are loaded and try "Offense Only," or publish more rankings.';
@@ -5689,7 +5784,7 @@ function adminApplyRolePermissions() {
   // Roster + Banner tabs are super-admin only
   document.querySelectorAll('.admin-tab').forEach(tab => {
     const onclick = tab.getAttribute('onclick') || '';
-    if (onclick.includes('banner') || onclick.includes('rosteredit') || onclick.includes("'roster'") || onclick.includes('users') || onclick.includes('schedule') || onclick.includes('traffic') || onclick.includes('coverage')) {
+    if (onclick.includes('banner') || onclick.includes('rosteredit') || onclick.includes("'roster'") || onclick.includes('users') || onclick.includes('schedule') || onclick.includes('traffic') || onclick.includes('coverage') || onclick.includes('prospects')) {
       tab.style.display = isSuper ? '' : 'none';
     }
   });
@@ -6011,6 +6106,7 @@ async function adminSwitchTab(name, el) {
   if (name === 'traffic' && typeof adminLoadTraffic === 'function') adminLoadTraffic();
   if (name === 'tradevalues' && typeof adminLoadTradeValues === 'function') adminLoadTradeValues();
   if (name === 'coverage' && typeof adminLoadSurveyCoverage === 'function') adminLoadSurveyCoverage();
+  if (name === 'prospects' && typeof adminLoadProspects === 'function') adminLoadProspects();
 }
 
 function adminToast(msg, color) {
@@ -6073,6 +6169,131 @@ async function loadSeasonBadge() {
       }
     }
   } catch(e) {}
+}
+
+// ===== 2027 PROSPECTS LIST (admin-maintained, stored in app_settings) =====
+const PROSPECT_POSITIONS = ['QB','RB','WR','TE','DL','LB','DB'];
+
+async function loadProspects2027() {
+  if (!window.sb) return;
+  try {
+    const { data } = await sb.from('app_settings').select('value').eq('key','prospects_2027').single();
+    if (data && data.value) {
+      const v = (typeof data.value === 'string') ? JSON.parse(data.value) : data.value;
+      const fresh = { QB:[], RB:[], WR:[], TE:[], DL:[], LB:[], DB:[] };
+      PROSPECT_POSITIONS.forEach(pos => {
+        if (Array.isArray(v[pos])) {
+          fresh[pos] = v[pos]
+            .filter(x => x && x.name)
+            .map(x => ({ name: String(x.name).trim(), school: String(x.school || '').trim() }));
+        }
+      });
+      prospects2027 = fresh;
+    }
+  } catch(e) { /* no prospects saved yet */ }
+}
+
+async function saveProspects2027() {
+  if (!window.sb) return { ok:false, msg:'No backend' };
+  try {
+    const { error } = await sb.from('app_settings').upsert({ key:'prospects_2027', value: prospects2027 });
+    if (error) return { ok:false, msg: error.message };
+    return { ok:true };
+  } catch(e) { return { ok:false, msg: e.message }; }
+}
+
+// ===== ADMIN: 2027 Prospects editor =====
+let prospectPos = 'QB';
+
+async function adminLoadProspects() {
+  if (!sbIsSuperAdmin()) {
+    const el = document.getElementById('admin-prospect-list');
+    if (el) el.innerHTML = '<div style="color:#e74c3c;font-size:13px">Super admin only.</div>';
+    return;
+  }
+  // Pull the latest from backend so edits made elsewhere are reflected
+  await loadProspects2027();
+  adminRenderProspectPosButtons();
+  adminRenderProspectList();
+}
+
+function adminRenderProspectPosButtons() {
+  const wrap = document.getElementById('admin-prospect-pos-btns');
+  if (!wrap) return;
+  wrap.innerHTML = PROSPECT_POSITIONS.map(pos => {
+    const n = (prospects2027[pos] || []).length;
+    const active = pos === prospectPos;
+    return '<div class="admin-badge' + (active ? ' sel' : '') + '" onclick="adminSelectProspectPos(\'' + pos + '\')">' + pos + ' (' + n + ')</div>';
+  }).join('');
+}
+
+function adminSelectProspectPos(pos) {
+  prospectPos = pos;
+  adminRenderProspectPosButtons();
+  adminRenderProspectList();
+}
+
+function adminRenderProspectList() {
+  const el = document.getElementById('admin-prospect-list');
+  if (!el) return;
+  const list = prospects2027[prospectPos] || [];
+  if (!list.length) {
+    el.innerHTML = '<div style="color:var(--muted);font-size:13px;padding:14px;text-align:center;background:#151918;border:1px solid #252C2A;border-radius:8px">No ' + prospectPos + ' prospects yet. Add one above.</div>';
+    return;
+  }
+  let html = '';
+  list.forEach((p, i) => {
+    const nm = (p.name || '').replace(/"/g, '&quot;');
+    const sc = (p.school || '').replace(/"/g, '&quot;');
+    html += '<div style="display:flex;gap:8px;align-items:center;padding:6px 8px;border-bottom:1px solid #1d2320">' +
+      '<span style="width:28px;text-align:center;font-family:Bebas Neue,sans-serif;font-size:15px;color:#1E90FF">' + (i+1) + '</span>' +
+      '<input class="admin-input" style="flex:2;padding:5px 9px;font-size:13px" id="prospect-name-' + i + '" value="' + nm + '" />' +
+      '<input class="admin-input" style="flex:1;padding:5px 9px;font-size:13px" id="prospect-school-' + i + '" value="' + sc + '" placeholder="School" />' +
+      '<button class="admin-btn admin-btn-primary" style="padding:4px 9px;font-size:11px" onclick="adminUpdateProspect(' + i + ')">Save</button>' +
+      '<button class="admin-btn admin-btn-danger" style="padding:4px 8px;font-size:11px" onclick="adminDeleteProspect(' + i + ')">\u2715</button>' +
+    '</div>';
+  });
+  el.innerHTML = html;
+}
+
+async function adminAddProspect() {
+  const nameEl = document.getElementById('prospect-add-name');
+  const schoolEl = document.getElementById('prospect-add-school');
+  const name = (nameEl.value || '').trim();
+  const school = (schoolEl.value || '').trim();
+  if (!name) { adminToast('Enter a player name', '#e74c3c'); return; }
+  if (!prospects2027[prospectPos]) prospects2027[prospectPos] = [];
+  prospects2027[prospectPos].push({ name, school });
+  const res = await saveProspects2027();
+  if (!res.ok) { adminToast('Save failed: ' + (res.msg||''), '#e74c3c'); return; }
+  nameEl.value = ''; schoolEl.value = '';
+  adminRenderProspectPosButtons();
+  adminRenderProspectList();
+  adminToast('\u2713 Added ' + name);
+}
+
+async function adminUpdateProspect(idx) {
+  const list = prospects2027[prospectPos];
+  if (!list || !list[idx]) return;
+  const name = (document.getElementById('prospect-name-' + idx).value || '').trim();
+  const school = (document.getElementById('prospect-school-' + idx).value || '').trim();
+  if (!name) { adminToast('Name cannot be empty', '#e74c3c'); return; }
+  list[idx] = { name, school };
+  const res = await saveProspects2027();
+  if (!res.ok) { adminToast('Save failed: ' + (res.msg||''), '#e74c3c'); return; }
+  adminToast('\u2713 Saved');
+}
+
+async function adminDeleteProspect(idx) {
+  const list = prospects2027[prospectPos];
+  if (!list || !list[idx]) return;
+  const removed = list[idx].name;
+  list.splice(idx, 1);
+  const res = await saveProspects2027();
+  if (!res.ok) { adminToast('Save failed: ' + (res.msg||''), '#e74c3c'); return; }
+  adminRenderProspectPosButtons();
+  adminRenderProspectList();
+  adminToast('Removed ' + removed);
 }
 
 function adminPreviewBanner() {
@@ -9631,6 +9852,7 @@ try{ loadNFLSchedule().then(() => { if(typeof renderSchedulePage==='function') r
 try{ loadCurrentWeek(); }catch(e){}
 try{ loadTradeSettings(); }catch(e){}
 try{ loadSeasonBadge(); }catch(e){}
+try{ loadProspects2027(); }catch(e){}
 </script>
 
 <!-- ===== ADMIN PANEL ===== -->
@@ -9692,6 +9914,7 @@ try{ loadSeasonBadge(); }catch(e){}
       <button class="admin-tab" onclick="adminSwitchTab('traffic',this)">📈 Traffic</button>
       <button class="admin-tab" onclick="adminSwitchTab('tradevalues',this)">⚖️ Trade Values</button>
       <button class="admin-tab" onclick="adminSwitchTab('coverage',this)">🔬 Survey Coverage</button>
+      <button class="admin-tab" onclick="adminSwitchTab('prospects',this)">🎓 2027 Prospects</button>
     </div>
 
     <!-- BANNER TAB -->
@@ -10005,6 +10228,18 @@ try{ loadSeasonBadge(); }catch(e){}
       </div>
       <div id="admin-coverage-content"></div>
     </div>
+    <!-- 2027 PROSPECTS TAB (super admin only) -->
+    <div id="admin-tab-prospects" class="admin-section">
+      <div style="font-size:13px;color:var(--muted);margin-bottom:14px">Maintain your 2027 draft prospects list. Add, edit (name &amp; school), or remove players at each position. This list feeds the 2027 Prospects mock draft.</div>
+      <div id="admin-prospect-pos-btns" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px"></div>
+      <div style="display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap">
+        <input id="prospect-add-name" class="admin-input" placeholder="Player name" style="flex:2;min-width:160px" />
+        <input id="prospect-add-school" class="admin-input" placeholder="School (optional)" style="flex:1;min-width:120px" />
+        <button class="admin-btn admin-btn-primary" onclick="adminAddProspect()" style="white-space:nowrap">+ Add</button>
+      </div>
+      <div id="admin-prospect-list"></div>
+    </div>
+
     <!-- TRADE VALUES TAB (super admin only) -->
     <div id="admin-tab-tradevalues" class="admin-section">
       <div style="font-size:13px;color:var(--muted);margin-bottom:16px">Tune how the Trade Calculator values players and picks. Changes apply to all users after saving.</div>
